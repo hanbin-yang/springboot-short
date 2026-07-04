@@ -69,6 +69,8 @@ public class SeckillDataInitializer implements ApplicationRunner {
                 a.setStatus(2);
                 activityMapper.updateById(a);
                 stockService.clearStock(a.getId());
+                // 清理提醒相关数据
+                redisTemplate.delete("seckill:remind:cfg:" + a.getId());
             }
         }
     }

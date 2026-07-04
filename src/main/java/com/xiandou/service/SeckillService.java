@@ -14,9 +14,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.stream.Collectors;
 
 @Service
@@ -38,13 +36,17 @@ public class SeckillService {
         this.redisTemplate = redisTemplate;
     }
 
-    /** 秒杀活动列表 */
+    private static final String REMIND_PREFIX = "seckill:remind:";
+    private static final String REMIND_CFG_PREFIX = "seckill:remind:cfg:";
+    private static final String REMIND_FIRED_PREFIX = "seckill:remind:fired:";
+
+    /** 秒杀活动列表（进行中 + 待开始） */
     public List<Map<String, Object>> getList() {
         List<SeckillActivity> activities = activityMapper.selectList(null);
         LocalDateTime now = LocalDateTime.now();
         return activities.stream()
                 .filter(a -> a.getStartTime() != null && a.getEndTime() != null)
-                .filter(a -> now.isAfter(a.getStartTime()) && now.isBefore(a.getEndTime()))
+                .filter(a -> now.isBefore(a.getEndTime())) // 未结束的都展示
                 .map(this::toVO)
                 .collect(Collectors.toList());
     }
@@ -95,6 +97,56 @@ public class SeckillService {
             redisTemplate.opsForSet().remove(userSetKey, String.valueOf(userId));
             return Result.fail("下单失败，请重试");
         }
+    }
+
+    // ==================== 提醒相关 ====================
+
+    /** 注册秒杀提醒 */
+    public void subscribeRemind(Long userId, Long activityId, int remindMinutes) {
+        redisTemplate.opsForSet().add(REMIND_PREFIX + userId, String.valueOf(activityId));
+        redisTemplate.opsForHash().put(REMIND_CFG_PREFIX + activityId, "remindMinutes", String.valueOf(remindMinutes));
+    }
+
+    /** 取消秒杀提醒 */
+    public void unsubscribeRemind(Long userId, Long activityId) {
+        redisTemplate.opsForSet().remove(REMIND_PREFIX + userId, String.valueOf(activityId));
+        redisTemplate.delete(REMIND_CFG_PREFIX + activityId);
+    }
+
+    /** 查询待触发的提醒列表 */
+    public List<Map<String, Object>> getPendingReminds(Long userId) {
+        Set<String> activityIds = redisTemplate.opsForSet().members(REMIND_PREFIX + userId);
+        if (activityIds == null || activityIds.isEmpty()) return List.of();
+
+        LocalDateTime now = LocalDateTime.now();
+        List<Map<String, Object>> result = new ArrayList<>();
+
+        for (String idStr : activityIds) {
+            Long activityId = Long.valueOf(idStr);
+            SeckillActivity activity = activityMapper.selectById(activityId);
+            if (activity == null || activity.getStartTime() == null) continue;
+            if (activity.getEndTime() != null && !now.isBefore(activity.getEndTime())) continue; // 已结束
+
+            // 检查是否已弹窗
+            Boolean isFired = redisTemplate.opsForSet().isMember(REMIND_FIRED_PREFIX + userId, idStr);
+            if (Boolean.TRUE.equals(isFired)) continue;
+
+            // 获取提醒提前分钟数
+            Object cfg = redisTemplate.opsForHash().get(REMIND_CFG_PREFIX + activityId, "remindMinutes");
+            int remindMin = cfg != null ? Integer.parseInt((String) cfg) : 5;
+
+            // 是否到达提醒时间
+            LocalDateTime remindTime = activity.getStartTime().minusMinutes(remindMin);
+            if (now.isAfter(remindTime) || now.isEqual(remindTime)) {
+                result.add(toVO(activity));
+            }
+        }
+        return result;
+    }
+
+    /** 标记提醒已弹窗 */
+    public void markRemindFired(Long userId, Long activityId) {
+        redisTemplate.opsForSet().add(REMIND_FIRED_PREFIX + userId, String.valueOf(activityId));
     }
 
     private Map<String, Object> toVO(SeckillActivity activity) {
