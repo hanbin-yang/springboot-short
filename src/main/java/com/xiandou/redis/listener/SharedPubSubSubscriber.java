@@ -1,8 +1,8 @@
 package com.xiandou.redis.listener;
 
 import com.xiandou.redis.constant.RedisKeyConstant;
+import io.lettuce.core.RedisChannelHandler;
 import io.lettuce.core.RedisConnectionStateListener;
-import io.lettuce.core.api.StatefulConnection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.connection.RedisConnection;
@@ -31,6 +31,9 @@ public class SharedPubSubSubscriber implements AutoCloseable {
     private static final long BACKOFF_MAX_MS = 10_000;
     private static final int BACKOFF_CAP = 6; // 2^6 = 64, 100 * 64 = 6400 < 10000
 
+    /** 心跳间隔，测试时可缩短 */
+    static final long HEARTBEAT_INTERVAL_MS = 5000;
+
     private final RedisConnectionFactory connectionFactory;
     private final ConcurrentHashMap<String, List<CompletableFuture<Void>>> pendingMap = new ConcurrentHashMap<>();
     private final AtomicBoolean started = new AtomicBoolean(false);
@@ -39,7 +42,12 @@ public class SharedPubSubSubscriber implements AutoCloseable {
     private volatile boolean closed = false;
     private volatile RedisConnection connection;
     private Thread subscriberThread;
-    private int reconnectAttempt = 0;
+    /** 连续失败次数（用于退避计算，成功连接时归零） */
+    private int consecutiveFailures = 0;
+    /** 总重连次数（仅用于日志，永不归零） */
+    private int totalReconnectCount = 0;
+    /** 心跳睡眠，提取为字段以便测试覆写 */
+    long heartbeatInterval = HEARTBEAT_INTERVAL_MS;
 
     public SharedPubSubSubscriber(RedisConnectionFactory connectionFactory) {
         this.connectionFactory = connectionFactory;
@@ -120,10 +128,11 @@ public class SharedPubSubSubscriber implements AutoCloseable {
     private void runSubscriptionLoop() {
         while (!closed) {
             RedisConnection conn = null;
+            boolean restored = false;
             try {
                 conn = connectionFactory.getConnection();
                 this.connection = conn;
-                reconnectAttempt = 0; // 连接成功，重置重连计数
+                consecutiveFailures = 0; // 连接成功，重置连续失败计数
                 log.info("SharedPubSubSubscriber 连接成功，准备订阅，模式={}", RedisKeyConstant.CHANNEL_PATTERN);
 
                 // 标记就绪（仅首次，重连时不再 countDown）
@@ -141,15 +150,14 @@ public class SharedPubSubSubscriber implements AutoCloseable {
                     }
                 }, RedisKeyConstant.CHANNEL_PATTERN.getBytes(StandardCharsets.UTF_8));
 
-                // Lettuce 的 pSubscribe 不阻塞，注册连接状态监听器检测断连
-                // 连接闪断后订阅会随旧连接丢失，ping() 无法感知，必须监听底层断开事件
+                // 注册连接状态监听器，断连瞬间标记 disconnected
                 AtomicBoolean disconnected = new AtomicBoolean(false);
                 try {
                     Object nativeConn = conn.getNativeConnection();
-                    if (nativeConn instanceof StatefulConnection) {
-                        ((StatefulConnection<?, ?>) nativeConn).addListener(
+                    if (nativeConn instanceof RedisChannelHandler) {
+                        ((RedisChannelHandler<?, ?>) nativeConn).addListener(
                             new RedisConnectionStateListener() {
-                                public void onRedisDisconnected(StatefulConnection<?, ?> c) {
+                                public void onRedisDisconnected(RedisChannelHandler<?, ?> c) {
                                     if (!closed) {
                                         log.warn("SharedPubSubSubscriber 检测到底层连接断开");
                                         disconnected.set(true);
@@ -159,20 +167,33 @@ public class SharedPubSubSubscriber implements AutoCloseable {
                         );
                     }
                 } catch (Exception ignored) {
-                    // 兼容非 Lettuce 驱动，退化到仅用 ping 检测
+                    // 兼容非 Lettuce 驱动，退化到无监听器
                 }
 
-                // 心跳保活：等待监听器检测断连（TCP Keepalive 负责底层检测）
-                // 不再需要 ping —— Keepalive 断开连接时，onRedisDisconnected 自动标记
+                // 心跳保活
                 while (true) {
                     try {
-                        Thread.sleep(5000);
+                        Thread.sleep(heartbeatInterval);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         break;
                     }
                     if (disconnected.compareAndSet(true, false)) {
-                        break; // 监听器检测到断连，退出重新订阅
+                        // 连接断开已标记，持续 ping 直到恢复
+                        log.warn("SharedPubSubSubscriber 连接断开，持续探测中...");
+                        while (!closed) {
+                            try {
+                                Thread.sleep(1000);
+                                conn.ping();     // 通了则返回正常，否则抛异常
+                                log.info("SharedPubSubSubscriber 连接已恢复，准备重订阅");
+                                restored = true;
+                                break;
+                            } catch (Exception ignored) {
+                                // 连接还未恢复，下一个循环继续 ping
+                            }
+                        }
+                        if (closed) break;     // 被关闭，退出外层循环
+                        break;                 // 连接恢复了，退出心跳，外层重订阅
                     }
                 }
             } catch (Exception e) {
@@ -190,9 +211,18 @@ public class SharedPubSubSubscriber implements AutoCloseable {
                 // 清理 pending future，让等待线程立即重试而非等到超时
                 failPendingFutures();
 
-                long delay = backoffDelay(reconnectAttempt++);
-                log.warn("SharedPubSubSubscriber 连接断开，{}ms 后重连（第{}次）...", delay, reconnectAttempt);
-                try { Thread.sleep(delay); } catch (InterruptedException ie) { break; }
+                totalReconnectCount++;
+                if (restored) {
+                    // ping 通了，连接已恢复，立即重订阅，不加退避延迟
+                    consecutiveFailures = 0;
+                    log.info("SharedPubSubSubscriber 立即重订阅（累计第{}次）", totalReconnectCount);
+                } else {
+                    // ping 一直不通，连接真的死了，用指数退避等
+                    long delay = backoffDelay(consecutiveFailures++);
+                    log.warn("SharedPubSubSubscriber 退避重连，{}ms 后重试（累计第{}次，连续第{}次）...",
+                            delay, totalReconnectCount, consecutiveFailures);
+                    try { Thread.sleep(delay); } catch (InterruptedException ie) { break; }
+                }
             }
         }
     }
