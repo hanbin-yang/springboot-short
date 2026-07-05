@@ -7,7 +7,7 @@ import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 
 import java.nio.charset.StandardCharsets;
-import java.util.List;
+import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -24,7 +24,10 @@ public class SharedPubSubSubscriber implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(SharedPubSubSubscriber.class);
 
-    private static final long RECONNECT_DELAY_MS = 5000;
+    // 重连退避参数
+    private static final long BACKOFF_BASE_MS = 100;
+    private static final long BACKOFF_MAX_MS = 10_000;
+    private static final int BACKOFF_CAP = 6; // 2^6 = 64, 100 * 64 = 6400 < 10000
 
     private final RedisConnectionFactory connectionFactory;
     private final ConcurrentHashMap<String, List<CompletableFuture<Void>>> pendingMap = new ConcurrentHashMap<>();
@@ -34,9 +37,31 @@ public class SharedPubSubSubscriber implements AutoCloseable {
     private volatile boolean closed = false;
     private volatile RedisConnection connection;
     private Thread subscriberThread;
+    private int reconnectAttempt = 0;
 
     public SharedPubSubSubscriber(RedisConnectionFactory connectionFactory) {
         this.connectionFactory = connectionFactory;
+    }
+
+    // ==================== 重连退避算法 ====================
+
+    /** 指数退避 + 随机 jitter */
+    private static long backoffDelay(int attempt) {
+        long base = Math.min(BACKOFF_BASE_MS * (1L << Math.min(attempt, BACKOFF_CAP)), BACKOFF_MAX_MS);
+        // jitter ±20%
+        double jitter = 0.8 + ThreadLocalRandom.current().nextDouble() * 0.4;
+        long delay = (long) (base * jitter);
+        return Math.max(delay, BACKOFF_BASE_MS); // 不低于基值
+    }
+
+    /** 清理所有 pending future，让等待线程立即重试 */
+    private void failPendingFutures() {
+        pendingMap.forEach((channel, list) -> {
+            List<CompletableFuture<Void>> copy = new ArrayList<>(list);
+            list.clear();
+            Exception ex = new RuntimeException("Redis PubSub 连接已断开，请重试");
+            copy.forEach(f -> f.completeExceptionally(ex));
+        });
     }
 
     /**
@@ -89,18 +114,21 @@ public class SharedPubSubSubscriber implements AutoCloseable {
         }
     }
 
-    /** 订阅循环：pSubscribe → 断开 → 自动重连 */
+    /** 订阅循环：连接 → pSubscribe → 心跳保活 → 断开 → 退避重连 */
     private void runSubscriptionLoop() {
         while (!closed) {
+            RedisConnection conn = null;
             try {
-                RedisConnection conn = connectionFactory.getConnection();
+                conn = connectionFactory.getConnection();
                 this.connection = conn;
+                reconnectAttempt = 0; // 连接成功，重置重连计数
                 log.info("SharedPubSubSubscriber 连接成功，准备订阅，模式={}", RedisKeyConstant.CHANNEL_PATTERN);
 
                 // 标记就绪（仅首次，重连时不再 countDown）
                 if (latchSignaled.compareAndSet(false, true)) {
                     readyLatch.countDown();
                 }
+
                 conn.pSubscribe((message, pattern) -> {
                     String channel = new String(message.getChannel(), StandardCharsets.UTF_8);
                     List<CompletableFuture<Void>> futures = pendingMap.remove(channel);
@@ -111,19 +139,35 @@ public class SharedPubSubSubscriber implements AutoCloseable {
                     }
                 }, RedisKeyConstant.CHANNEL_PATTERN.getBytes(StandardCharsets.UTF_8));
 
-                // 走到这里说明连接已断开（pSubscribe 返回）
-                try { conn.close(); } catch (Exception ignored) {}
-                this.connection = null;
-                log.warn("SharedPubSubSubscriber 连接断开，{}ms 后重连...", RECONNECT_DELAY_MS);
-            } catch (Exception e) {
-                this.connection = null;
-                if (!closed) {
-                    log.warn("SharedPubSubSubscriber 异常，{}ms 后重连: {}", RECONNECT_DELAY_MS, e.toString());
+                // Lettuce 的 pSubscribe 不阻塞，此处手动保活：定期心跳检测
+                // pSubscribe 返回 ≠ 连接断开，需要主动检测连接健康状态
+                while (!closed) {
+                    try {
+                        Thread.sleep(5000);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    conn.ping(); // 连接断开时会抛异常
                 }
+            } catch (Exception e) {
+                if (!closed) {
+                    log.warn("SharedPubSubSubscriber 异常，准备重连: {}", e.toString());
+                }
+            } finally {
+                if (conn != null) {
+                    try { conn.close(); } catch (Exception ignored) {}
+                }
+                this.connection = null;
             }
 
             if (!closed) {
-                try { Thread.sleep(RECONNECT_DELAY_MS); } catch (InterruptedException ie) { break; }
+                // 清理 pending future，让等待线程立即重试而非等到超时
+                failPendingFutures();
+
+                long delay = backoffDelay(reconnectAttempt++);
+                log.warn("SharedPubSubSubscriber 连接断开，{}ms 后重连（第{}次）...", delay, reconnectAttempt);
+                try { Thread.sleep(delay); } catch (InterruptedException ie) { break; }
             }
         }
     }
