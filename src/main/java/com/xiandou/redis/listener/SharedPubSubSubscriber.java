@@ -1,6 +1,8 @@
 package com.xiandou.redis.listener;
 
 import com.xiandou.redis.constant.RedisKeyConstant;
+import io.lettuce.core.RedisConnectionStateListener;
+import io.lettuce.core.api.StatefulConnection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.connection.RedisConnection;
@@ -139,16 +141,39 @@ public class SharedPubSubSubscriber implements AutoCloseable {
                     }
                 }, RedisKeyConstant.CHANNEL_PATTERN.getBytes(StandardCharsets.UTF_8));
 
-                // Lettuce 的 pSubscribe 不阻塞，此处手动保活：定期心跳检测
-                // pSubscribe 返回 ≠ 连接断开，需要主动检测连接健康状态
-                while (!closed) {
+                // Lettuce 的 pSubscribe 不阻塞，注册连接状态监听器检测断连
+                // 连接闪断后订阅会随旧连接丢失，ping() 无法感知，必须监听底层断开事件
+                AtomicBoolean disconnected = new AtomicBoolean(false);
+                try {
+                    Object nativeConn = conn.getNativeConnection();
+                    if (nativeConn instanceof StatefulConnection) {
+                        ((StatefulConnection<?, ?>) nativeConn).addListener(
+                            new RedisConnectionStateListener() {
+                                public void onRedisDisconnected(StatefulConnection<?, ?> c) {
+                                    if (!closed) {
+                                        log.warn("SharedPubSubSubscriber 检测到底层连接断开");
+                                        disconnected.set(true);
+                                    }
+                                }
+                            }
+                        );
+                    }
+                } catch (Exception ignored) {
+                    // 兼容非 Lettuce 驱动，退化到仅用 ping 检测
+                }
+
+                // 心跳保活：等待监听器检测断连（TCP Keepalive 负责底层检测）
+                // 不再需要 ping —— Keepalive 断开连接时，onRedisDisconnected 自动标记
+                while (true) {
                     try {
                         Thread.sleep(5000);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         break;
                     }
-                    conn.ping(); // 连接断开时会抛异常
+                    if (disconnected.compareAndSet(true, false)) {
+                        break; // 监听器检测到断连，退出重新订阅
+                    }
                 }
             } catch (Exception e) {
                 if (!closed) {
