@@ -17,14 +17,15 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 /**
- * SharedPubSubSubscriber 单元测试 —— 验证保活机制正确性。
+ * SharedPubSubSubscriber 单元测试 —— 事件驱动重构。
  *
  * <p>覆盖场景：
  * <ul>
  *   <li>订阅启动后注册了连接状态监听器</li>
- *   <li>连接断开时触发监听器，线程重新连接</li>
- *   <li>连接断开时 pending future 被异常完成，await 返回 false</li>
- *   <li>close() 正确清理并停止线程</li>
+ *   <li>监听器触发 → pending future 被异常完成 → await 返回 false</li>
+ *   <li>监听器触发 → 连接可用 → 立即重订阅（不退避）</li>
+ *   <li>close() 释放 latch → 线程退出</li>
+ *   <li>连接失败 → 退避重试直到成功</li>
  * </ul>
  */
 @ExtendWith(MockitoExtension.class)
@@ -44,15 +45,12 @@ class SharedPubSubSubscriberTest {
 
     @BeforeEach
     void setUp() {
-        // pSubscribe 是 void 方法
         doNothing().when(connection).pSubscribe(any(), any(byte[].class));
-        // getNativeConnection 返回 mock（通过 instanceof RedisChannelHandler 检测）
         when(connection.getNativeConnection()).thenReturn(nativeConnection);
-        // getConnection 默认返回同一个 connection mock
         when(connectionFactory.getConnection()).thenReturn(connection);
 
         subscriber = new SharedPubSubSubscriber(connectionFactory);
-        subscriber.heartbeatInterval = 100; // 测试用：100ms 心跳，避免等 5 秒
+        subscriber.probeInterval = 10; // 测试用：10ms 探测间隔
         executor = Executors.newSingleThreadExecutor();
     }
 
@@ -61,113 +59,90 @@ class SharedPubSubSubscriberTest {
         subscriber.close();
         executor.shutdownNow();
         executor.awaitTermination(2, TimeUnit.SECONDS);
-        // 清除可能的中断标志
         Thread.interrupted();
+    }
+
+    /** 获取最新注册的监听器 */
+    private RedisConnectionStateListener captureListener() throws Exception {
+        ArgumentCaptor<RedisConnectionStateListener> captor =
+                ArgumentCaptor.forClass(RedisConnectionStateListener.class);
+        verify(nativeConnection, timeout(2000)).addListener(captor.capture());
+        return captor.getValue();
     }
 
     @Test
     @DisplayName("订阅启动后注册了连接状态监听器")
-    void subscriberRegistersConnectionStateListener() throws Exception {
-        // 启动订阅（await 触发后台线程启动）
-        Future<Boolean> future = executor.submit(() -> subscriber.await("test:ch", 2000));
-        Thread.sleep(300);
+    void registersListenerOnSubscribe() throws Exception {
+        executor.submit(() -> subscriber.await("ch", 2000));
+        Thread.sleep(200);
 
-        // 验证：addListener 被调用，且参数是 RedisConnectionStateListener
         verify(nativeConnection, timeout(1000)).addListener(any(RedisConnectionStateListener.class));
-        // 验证连接已建立
         verify(connectionFactory, atLeastOnce()).getConnection();
-        // 验证 pSubscribe 已注册
         verify(connection, atLeastOnce()).pSubscribe(any(), any(byte[].class));
-
-        // 等待 await 超时返回
-        future.get(3000, TimeUnit.MILLISECONDS);
     }
 
     @Test
-    @DisplayName("连接断开后触发重新连接")
-    void disconnectTriggersReconnect() throws Exception {
-        // 准备第二个连接 mock（重连时使用）
-        RedisConnection connection2 = mock(RedisConnection.class);
-        doNothing().when(connection2).pSubscribe(any(), any(byte[].class));
-        when(connection2.getNativeConnection()).thenReturn(nativeConnection);
-        // 首次返回 connection1，重连返回 connection2
-        when(connectionFactory.getConnection()).thenReturn(connection, connection2);
-
-        // 启动订阅
-        executor.submit(() -> subscriber.await("test:ch", 3000));
-        Thread.sleep(300);
-
-        // 获取已注册的监听器
-        ArgumentCaptor<RedisConnectionStateListener> captor =
-                ArgumentCaptor.forClass(RedisConnectionStateListener.class);
-        verify(nativeConnection, timeout(1000)).addListener(captor.capture());
-        RedisConnectionStateListener listener = captor.getValue();
-        assertNotNull(listener);
-
-        // 模拟连接断开 → 监听器触发
-        listener.onRedisDisconnected(nativeConnection);
-
-        // 等待重连（退避 ~100ms + 处理时间）
-        Thread.sleep(1500);
-
-        // 验证：getConnection 被再次调用（建立新连接）
-        verify(connectionFactory, atLeast(2)).getConnection();
-        // 验证：新连接也注册了 pSubscribe（订阅恢复）
-        verify(connection2, timeout(1000)).pSubscribe(any(), any(byte[].class));
-    }
-
-    @Test
-    @DisplayName("连接断开后 pending future 被异常 complete，await 返回 false")
+    @DisplayName("断连后 pending future 被异常 complete，await 返回 false")
     void disconnectFailsPendingFuture() throws Exception {
-        // 启动订阅
-        Future<Boolean> awaitFuture = executor.submit(() -> subscriber.await("test:ch", 5000));
-        Thread.sleep(300);
+        Future<Boolean> awaitFuture = executor.submit(() -> subscriber.await("ch", 5000));
+        Thread.sleep(200);
 
-        // 获取监听器
-        ArgumentCaptor<RedisConnectionStateListener> captor =
-                ArgumentCaptor.forClass(RedisConnectionStateListener.class);
-        verify(nativeConnection, timeout(1000)).addListener(captor.capture());
-        RedisConnectionStateListener listener = captor.getValue();
+        RedisConnectionStateListener listener = captureListener();
 
-        // 模拟连接断开
+        // 触发断连 → latch 释放 → pending future 被异常 complete
         listener.onRedisDisconnected(nativeConnection);
 
-        // await 应该因为 future 被异常 complete 而提前返回 false
         Boolean result = awaitFuture.get(3000, TimeUnit.MILLISECONDS);
-        assertNotNull(result);
         assertFalse(result, "断连后 await 应返回 false");
     }
 
     @Test
-    @DisplayName("close 后线程停止，不再尝试重连")
-    void closeStopsReconnection() throws Exception {
-        AtomicBoolean connected = new AtomicBoolean(true);
-        when(connectionFactory.getConnection()).thenAnswer(invocation -> {
-            if (!connected.get()) throw new RuntimeException("连接已关闭");
-            return connection;
-        });
+    @DisplayName("断连后连接可用则立即重订阅（不退避）")
+    void disconnectThenResubscribe() throws Exception {
+        executor.submit(() -> subscriber.await("ch", 5000));
+        Thread.sleep(200);
+        RedisConnectionStateListener listener = captureListener();
 
-        // 启动订阅
-        executor.submit(() -> subscriber.await("test:ch", 3000));
-        Thread.sleep(300);
+        // 触发断连
+        listener.onRedisDisconnected(nativeConnection);
+
+        // 探测 ping 会成功（mock 默认返回 null），应直接重订阅
+        Thread.sleep(500);
+        // 验证 pSubscribe 被再次调用（重订阅）
+        verify(connection, timeout(2000).atLeast(2)).pSubscribe(any(), any(byte[].class));
+        // 验证 addListener 被再次调用（新监听器）
+        verify(nativeConnection, timeout(2000).atLeast(2)).addListener(any(RedisConnectionStateListener.class));
+    }
+
+    @Test
+    @DisplayName("close 释放 latch，线程退出")
+    void closeReleasesLatch() throws Exception {
+        executor.submit(() -> subscriber.await("ch", 5000));
+        Thread.sleep(200);
         verify(connectionFactory, atLeastOnce()).getConnection();
 
-        // 关闭订阅器
         subscriber.close();
-        connected.set(false);
-        Thread.sleep(200);
 
-        // 验证：close 后没有再建立新连接
-        long callCount = mockingDetails(connectionFactory).getInvocations().stream()
-                .filter(i -> i.getMethod().getName().equals("getConnection"))
-                .count();
-        // 只有关闭前建立的那一次（或加上重连，但 close 后不应有）
-        // 这里主要验证 close 后线程不再发起新连接，而不是验证精确计数
+        // close 后不应再发起任何新连接
+        Thread.sleep(500);
+        verify(connectionFactory, atMost(1)).getConnection();
+    }
+
+    @Test
+    @DisplayName("连接失败时退避重试直到成功")
+    void connectWithBackoff() throws Exception {
+        // 前两次失败，第三次成功
+        when(connectionFactory.getConnection())
+                .thenThrow(new RuntimeException("连接失败 #1"))
+                .thenThrow(new RuntimeException("连接失败 #2"))
+                .thenReturn(connection);
+
+        executor.submit(() -> subscriber.await("ch", 2000));
         Thread.sleep(2000);
-        long callCountAfter = mockingDetails(connectionFactory).getInvocations().stream()
-                .filter(i -> i.getMethod().getName().equals("getConnection"))
-                .count();
-        // 2 秒内不应再有新的 getConnection 调用
-        assertEquals(callCount, callCountAfter, "close 后不应再发起新连接");
+
+        // 验证三次 getConnection（失败2次 + 成功1次）
+        verify(connectionFactory, atLeast(3)).getConnection();
+        // 验证最终订阅成功
+        verify(connection, timeout(1000).atLeastOnce()).pSubscribe(any(), any(byte[].class));
     }
 }
