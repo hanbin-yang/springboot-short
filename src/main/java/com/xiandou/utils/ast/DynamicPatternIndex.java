@@ -106,7 +106,7 @@ public final class DynamicPatternIndex {
                     deltaPatterns.put(e.getKey(), e.getValue());
                 }
             }
-            publish(s, new Snapshot(s.stable, new LogPatternIndex(deltaPatterns),
+            publish(new Snapshot(s.stable, new LogPatternIndex(deltaPatterns),
                     tombstones, Collections.unmodifiableMap(registry)));
         }
     }
@@ -139,7 +139,7 @@ public final class DynamicPatternIndex {
                     deltaPatterns.put(e.getKey(), e.getValue());
                 }
             }
-            publish(s, new Snapshot(s.stable, new LogPatternIndex(deltaPatterns),
+            publish(new Snapshot(s.stable, new LogPatternIndex(deltaPatterns),
                     tombstones, Collections.unmodifiableMap(registry)));
         }
     }
@@ -183,7 +183,7 @@ public final class DynamicPatternIndex {
                     deltaPatterns.put(e.getKey(), e.getValue());
                 }
             }
-            publish(s, new Snapshot(s.stable, new LogPatternIndex(deltaPatterns),
+            publish(new Snapshot(s.stable, new LogPatternIndex(deltaPatterns),
                     tombstones, Collections.unmodifiableMap(registry)));
         }
     }
@@ -239,8 +239,12 @@ public final class DynamicPatternIndex {
         return result;
     }
 
-    /** 写操作完成后按阈值合并；构建在写锁内完成，但消费线程读的是旧快照，无感 */
-    private void publish(Snapshot old, Snapshot next) {
+    /**
+     * 写操作完成后按阈值合并；构建在写锁内完成，但消费线程读的是旧快照，无感。
+     * 无需传入旧快照做 CAS：整个 put/remove/applyBatch 都在 writeLock 内串行执行，
+     * volatile 引用赋值本身就是原子的发布点。
+     */
+    private void publish(Snapshot next) {
         if (next.delta.size() >= deltaThreshold || next.tombstones.size() >= deltaThreshold) {
             next = compactInto(next);
         }
